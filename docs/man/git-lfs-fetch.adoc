@@ -77,8 +77,10 @@ For each object of a batch there is exactly one `done` or `failed` line, also
 when several objects share an object ID, and a `batch` line with the number of
 failed objects follows them. `progress` lines report the bytes read of an object
 so far, at most five times a second per object. The `message` of a `failed` line
-holds all errors of the batch. Without `--batch`, each object is a batch of its
-own.
+holds the error of that object, or, if it has none of its own, the errors of the
+batch which belong to no object, shortened to 2 KB. A size of 0 is only accepted
+for the empty object; other objects of size 0 are requested like any other.
+Without `--batch`, each object is a batch of its own.
 
 A failed object does not end the command, and the exit status does not reflect
 it. The command ends when standard input is closed.

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -110,10 +111,63 @@ func (r *fetchReporter) write(event interface{}) {
 	}
 }
 
+// maxGeneralMessage bounds the message of an object without an error of its
+// own, which is repeated for every such object.
+const maxGeneralMessage = 2048
+
+// fetchErrors collects the errors of the objects of one batch.
+type fetchErrors struct {
+	mu    sync.Mutex
+	byOid map[string][]string
+}
+
+func newFetchErrors() *fetchErrors {
+	return &fetchErrors{byOid: make(map[string][]string)}
+}
+
+func (e *fetchErrors) add(oid string, err error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if message := err.Error(); !slices.Contains(e.byOid[oid], message) {
+		e.byOid[oid] = append(e.byOid[oid], message)
+	}
+}
+
+// message returns why the object failed: its own errors, or else the general
+// ones of the batch.
+func (e *fetchErrors) message(oid string, general []error) string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if own := e.byOid[oid]; len(own) > 0 {
+		return strings.Join(own, "\n")
+	}
+
+	var messages []string
+	for _, err := range general {
+		if message := err.Error(); !slices.Contains(messages, message) {
+			messages = append(messages, message)
+		}
+	}
+	joined := strings.Join(messages, "\n")
+	if joined == "" {
+		return tr.Tr.Get("Object was not downloaded")
+	}
+	if len(joined) > maxGeneralMessage {
+		joined = strings.ToValidUTF8(joined[:maxGeneralMessage], "")
+	}
+	return joined
+}
+
 // fetchReported downloads one batch and reports exactly one "done" or "failed"
 // event for each of the given pointers, followed by one "batch" event.
 func fetchReported(allPointers []*lfs.WrappedPointer, r *fetchReporter) {
 	r.startBatch(allPointers)
+
+	// Errors are collected for the panic log, which this process writes long
+	// before it ends.
+	defer ErrorBuffer.Reset()
 
 	missing, meter, logger := pointersToFetch(allPointers, nil, os.Stderr)
 	defer logger.Close()
@@ -131,9 +185,16 @@ func fetchReported(allPointers []*lfs.WrappedPointer, r *fetchReporter) {
 		}
 	}
 
+	// Even an empty queue connects to a pure SSH remote when it finishes.
+	if len(missing) == 0 {
+		r.batch(0)
+		return
+	}
+
+	errs := newFetchErrors()
 	q := newDownloadQueue(
 		getTransferManifestOperationRemote("download", cfg.Remote()),
-		cfg.Remote(), tq.WithProgress(meter),
+		cfg.Remote(), tq.WithProgress(meter), tq.OnObjectError(errs.add),
 	)
 	meter.OnFileBytes = r.progress
 
@@ -159,14 +220,8 @@ func fetchReported(allPointers []*lfs.WrappedPointer, r *fetchReporter) {
 	q.Wait()
 	wg.Wait()
 
-	var messages []string
 	for _, err := range q.Errors() {
 		FullError(err)
-		messages = append(messages, err.Error())
-	}
-	message := strings.Join(messages, "\n")
-	if message == "" {
-		message = tr.Tr.Get("Object was not downloaded")
 	}
 
 	failed := 0
@@ -175,10 +230,10 @@ func fetchReported(allPointers []*lfs.WrappedPointer, r *fetchReporter) {
 			continue
 		}
 		waiting[p.Oid]--
-		if cfg.LFSObjectExists(p.Oid, p.Size) {
+		if objectInStore(p.Oid, p.Size) {
 			r.done(p.Oid)
 		} else {
-			r.failed(p.Oid, message)
+			r.failed(p.Oid, errs.message(p.Oid, q.GeneralErrors()))
 			failed++
 		}
 	}

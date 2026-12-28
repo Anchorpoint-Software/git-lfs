@@ -1055,8 +1055,88 @@ begin_test "fetch --report: an object that is already here"
   [ "0" -eq "${PIPESTATUS[1]}" ]
   printf '{"event":"done","oid":"%s"}\n{"event":"batch","failed":0}\n' "$first_oid" > expected.log
   diff -u expected.log report.log
+  grep "tq: running as batched queue" fetch.log && exit 1
   grep "tq: sending batch" fetch.log && exit 1
   grep "HTTP: " fetch.log && exit 1 || true
+)
+end_test
+
+begin_test "fetch --report: every failed object has its own message"
+(
+  set -e
+  setup_stdin_pointer_repo "$reponame-stdin-errors"
+
+  # the test server answers the first downloads of this content with status 500
+  broken="storage-download-retry"
+  printf "%s" "$broken" > d.dat
+  git add d.dat
+  git commit -m "add d.dat"
+  git push origin main
+  rm -rf .git/lfs/objects
+  git config lfs.transfer.maxretries 1
+
+  first_oid="$(calc_oid "first")"
+  broken_oid="$(calc_oid "$broken")"
+  unknown_oid="$(calc_oid "unknown")"
+  zero_oid="$(calc_oid "zero")"
+  empty_oid="$(calc_oid "")"
+
+  : > report.log
+  {
+    stdin_pointer a.dat "first"
+    stdin_pointer unknown.dat "unknown"
+    stdin_pointer d.dat "$broken"
+    stdin_pointer unknown-again.dat "unknown"
+    stdin_pointer copy-of-a.dat "first"
+    stdin_pointer empty.dat ""
+    # size 0 although the ID is not that of the empty object
+    printf "zero.dat\n0\n%s\n0\n" "$zero_oid"
+    echo "flush"
+    wait_for_batches report.log 1
+    stdin_pointer a.dat "first"
+    stdin_pointer copy-of-a.dat "first"
+    echo "flush"
+  } | git lfs fetch --stdin-pointer --batch --report > report.log 2> fetch.log
+
+  [ "0" -eq "${PIPESTATUS[1]}" ]
+  grep -v '"event":"progress"' report.log > events.log
+  head -n 8 events.log > first.log
+  tail -n +9 events.log > second.log
+
+  [ "2" -eq "$(grep -c "\"done\",\"oid\":\"$first_oid\"" first.log)" ]
+  [ "1" -eq "$(grep -c "\"done\",\"oid\":\"$empty_oid\"" first.log)" ]
+
+  grep "\"failed\",\"oid\":\"$unknown_oid\"" first.log > unknown.log
+  [ "2" -eq "$(wc -l < unknown.log)" ]
+  [ "2" -eq "$(grep -c "$unknown_oid\] Object $unknown_oid does not exist" unknown.log)" ]
+  grep -e "$broken_oid" -e "$zero_oid" unknown.log && exit 1
+
+  grep "\"failed\",\"oid\":\"$broken_oid\"" first.log > broken.log
+  [ "1" -eq "$(wc -l < broken.log)" ]
+  grep "storage/$broken_oid" broken.log
+  grep -e "$unknown_oid" -e "$zero_oid" -e "does not exist" broken.log && exit 1
+
+  grep "\"failed\",\"oid\":\"$zero_oid\",\"message\":\".*$zero_oid\] Object $zero_oid does not exist" first.log
+  [ '{"event":"batch","failed":4}' = "$(tail -n 1 first.log)" ]
+
+  printf '{"event":"done","oid":"%s"}\n{"event":"done","oid":"%s"}\n{"event":"batch","failed":0}\n' \
+    "$first_oid" "$first_oid" > expected.log
+  diff -u expected.log second.log
+)
+end_test
+
+begin_test "fetch --report without --batch: flush is not a separator"
+(
+  set -e
+  setup_stdin_pointer_repo "$reponame-stdin-unbatched"
+  first_oid="$(calc_oid "first")"
+
+  printf "flush\n0\n%s\n5\n" "$first_oid" |
+    git lfs fetch --stdin-pointer --report > report.log 2> fetch.log
+
+  grep -v '"event":"progress"' report.log > events.log
+  printf '{"event":"done","oid":"%s"}\n{"event":"batch","failed":0}\n' "$first_oid" > expected.log
+  diff -u expected.log events.log
 )
 end_test
 

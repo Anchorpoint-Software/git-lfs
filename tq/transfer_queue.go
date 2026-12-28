@@ -194,6 +194,8 @@ type TransferQueue struct {
 	adapterInitMutex  sync.Mutex
 	dryRun            bool
 	cb                tools.CopyCallback
+	onObjectError     func(oid string, err error)
+	generalErrors     []error
 	meter             *Meter
 	errors            []error
 	transfers         map[string]*objects
@@ -298,6 +300,24 @@ func WithBufferDepth(depth int) Option {
 	return func(tq *TransferQueue) { tq.bufferDepth = depth }
 }
 
+// OnObjectError sets a function which is called each time an object is given
+// up, with the error that caused it. Attempts which are retried are not
+// reported. It may be called concurrently.
+func OnObjectError(f func(oid string, err error)) Option {
+	return func(tq *TransferQueue) {
+		tq.onObjectError = f
+	}
+}
+
+// attributedError marks an error which belongs to one or more objects.
+type attributedError struct{ error }
+
+func (q *TransferQueue) giveUp(oid string, err error) {
+	if q.onObjectError != nil {
+		q.onObjectError(oid, err)
+	}
+}
+
 // NewTransferQueue builds a TransferQueue, direction and underlying mechanism determined by adapter
 func NewTransferQueue(dir Direction, manifest Manifest, remote string, options ...Option) *TransferQueue {
 	q := &TransferQueue{
@@ -358,7 +378,8 @@ func (q *TransferQueue) Add(name, path, oid string, size int64, missing bool, er
 	q.Upgrade()
 
 	if err != nil {
-		q.errorc <- err
+		q.giveUp(oid, err)
+		q.errorc <- attributedError{err}
 		return
 	}
 
@@ -470,7 +491,12 @@ func (q *TransferQueue) collectBatches() {
 
 			retries, err = q.enqueueAndCollectRetriesFor(next)
 			if err != nil {
-				q.errorc <- err
+				if errors.IsRetriableError(err) {
+					// a failed batch call, whose objects have it already
+					q.errorc <- attributedError{err}
+				} else {
+					q.errorc <- err
+				}
 			}
 		}()
 
@@ -595,6 +621,7 @@ func (q *TransferQueue) enqueueAndCollectRetriesFor(batch batch) (batch, error) 
 					enqueueRetry(t, err, &readyTime)
 				} else {
 					hasNonRetriableObjects = true
+					q.giveUp(t.Oid, err)
 					q.wait.Done()
 				}
 			}
@@ -647,7 +674,9 @@ func (q *TransferQueue) enqueueAndCollectRetriesFor(batch batch) (batch, error) 
 
 	for _, o := range bRes.Objects {
 		if o.Error != nil {
-			q.errorc <- errors.Wrapf(o.Error, "[%v] %v", o.Oid, o.Error.Message)
+			err := errors.Wrapf(o.Error, "[%v] %v", o.Oid, o.Error.Message)
+			q.giveUp(o.Oid, err)
+			q.errorc <- attributedError{err}
 			q.Skip(o.Size)
 			q.wait.Done()
 
@@ -675,7 +704,9 @@ func (q *TransferQueue) enqueueAndCollectRetriesFor(batch batch) (batch, error) 
 				if q.canRetryObject(tr.Oid, err) {
 					enqueueRetry(objects.First(), err, nil)
 				} else {
-					q.errorc <- errors.Errorf("[%v] %v", tr.Name, err)
+					err = errors.Errorf("[%v] %v", tr.Name, err)
+					q.giveUp(tr.Oid, err)
+					q.errorc <- attributedError{err}
 
 					q.Skip(o.Size)
 					q.wait.Done()
@@ -716,8 +747,9 @@ func (q *TransferQueue) addToAdapter(e lfshttp.Endpoint, pending []*Transfer) <-
 	if err := q.ensureAdapterBegun(e); err != nil {
 		close(retries)
 
-		q.errorc <- err
+		q.errorc <- attributedError{err}
 		for _, t := range pending {
+			q.giveUp(t.Oid, err)
 			q.Skip(t.Size)
 			q.wait.Done()
 		}
@@ -849,10 +881,11 @@ func (q *TransferQueue) handleTransferResult(
 			// the retry channel, and the error will be reported
 			// immediately (unless the error is in response to a
 			// HTTP 422).
+			q.giveUp(oid, res.Error)
 			if errors.IsUnprocessableEntityError(res.Error) {
 				q.unsupportedContentType = true
 			} else {
-				q.errorc <- res.Error
+				q.errorc <- attributedError{res.Error}
 			}
 			q.wait.Done()
 		}
@@ -1013,7 +1046,12 @@ func (q *TransferQueue) Watch() chan *Transfer {
 // This goroutine collects errors returned from transfers
 func (q *TransferQueue) errorCollector() {
 	for err := range q.errorc {
-		q.errors = append(q.errors, err)
+		if a, ok := err.(attributedError); ok {
+			q.errors = append(q.errors, a.error)
+		} else {
+			q.errors = append(q.errors, err)
+			q.generalErrors = append(q.generalErrors, err)
+		}
 	}
 	q.errorwait.Done()
 }
@@ -1058,6 +1096,11 @@ func (q *TransferQueue) canRetryObjectLater(oid string, err error) (time.Time, b
 	}
 
 	return q.canRetryLater(err)
+}
+
+// GeneralErrors returns those of Errors() which belong to no particular object.
+func (q *TransferQueue) GeneralErrors() []error {
+	return q.generalErrors
 }
 
 // Errors returns any errors encountered during transfer.
