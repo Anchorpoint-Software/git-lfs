@@ -1,0 +1,186 @@
+package commands
+
+import (
+	"encoding/json"
+	"io"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/git-lfs/git-lfs/v3/lfs"
+	"github.com/git-lfs/git-lfs/v3/tq"
+	"github.com/git-lfs/git-lfs/v3/tr"
+)
+
+// fetchProgressInterval limits the progress events of one object to five a
+// second.
+const fetchProgressInterval = 200 * time.Millisecond
+
+type fetchProgressEvent struct {
+	Event string `json:"event"`
+	Oid   string `json:"oid"`
+	Done  int64  `json:"done"`
+	Size  int64  `json:"size"`
+}
+
+type fetchDoneEvent struct {
+	Event string `json:"event"`
+	Oid   string `json:"oid"`
+}
+
+type fetchFailedEvent struct {
+	Event   string `json:"event"`
+	Oid     string `json:"oid"`
+	Message string `json:"message"`
+}
+
+type fetchBatchEvent struct {
+	Event  string `json:"event"`
+	Failed int    `json:"failed"`
+}
+
+// fetchReporter writes the events of `fetch --report`, one JSON object per
+// line. Each line is a single unbuffered write, so a reader sees it at once.
+type fetchReporter struct {
+	mu   sync.Mutex
+	out  io.Writer
+	now  func() time.Time
+	size map[string]int64
+	last map[string]time.Time
+}
+
+func newFetchReporter(out io.Writer) *fetchReporter {
+	return &fetchReporter{out: out, now: time.Now}
+}
+
+// startBatch forgets everything about the previous batch.
+func (r *fetchReporter) startBatch(pointers []*lfs.WrappedPointer) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.size = make(map[string]int64, len(pointers))
+	r.last = make(map[string]time.Time)
+	for _, p := range pointers {
+		r.size[p.Oid] = p.Size
+	}
+}
+
+// progress is called by the transfer workers, concurrently.
+func (r *fetchReporter) progress(oid string, read int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := r.now()
+	if last, ok := r.last[oid]; ok && now.Sub(last) < fetchProgressInterval {
+		return
+	}
+	r.last[oid] = now
+	r.write(fetchProgressEvent{"progress", oid, read, r.size[oid]})
+}
+
+func (r *fetchReporter) done(oid string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.write(fetchDoneEvent{"done", oid})
+}
+
+func (r *fetchReporter) failed(oid, message string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.write(fetchFailedEvent{"failed", oid, message})
+}
+
+func (r *fetchReporter) batch(failed int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.write(fetchBatchEvent{"batch", failed})
+}
+
+func (r *fetchReporter) write(event interface{}) {
+	line, err := json.Marshal(event)
+	if err != nil {
+		ExitWithError(err)
+	}
+	if _, err := r.out.Write(append(line, '\n')); err != nil {
+		ExitWithError(err)
+	}
+}
+
+// fetchReported downloads one batch and reports exactly one "done" or "failed"
+// event for each of the given pointers, followed by one "batch" event.
+func fetchReported(allPointers []*lfs.WrappedPointer, r *fetchReporter) {
+	r.startBatch(allPointers)
+
+	missing, meter, logger := pointersToFetch(allPointers, nil, os.Stderr)
+	defer logger.Close()
+	defer meter.Finish()
+
+	queued := make(map[*lfs.WrappedPointer]bool, len(missing))
+	waiting := make(map[string]int, len(missing))
+	for _, p := range missing {
+		queued[p] = true
+		waiting[p.Oid]++
+	}
+	for _, p := range allPointers {
+		if !queued[p] {
+			r.done(p.Oid)
+		}
+	}
+
+	q := newDownloadQueue(
+		getTransferManifestOperationRemote("download", cfg.Remote()),
+		cfg.Remote(), tq.WithProgress(meter),
+	)
+	meter.OnFileBytes = r.progress
+
+	var wg sync.WaitGroup
+	transfers := q.Watch()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for t := range transfers {
+			if waiting[t.Oid] > 0 {
+				waiting[t.Oid]--
+				r.done(t.Oid)
+			}
+		}
+	}()
+
+	for _, p := range missing {
+		// The queue knows each transfer by name only when it reports the
+		// bytes read, so the object ID is used as the name.
+		_, path, oid, size, isMissing, err := downloadTransfer(p)
+		q.Add(oid, path, oid, size, isMissing, err)
+	}
+	q.Wait()
+	wg.Wait()
+
+	var messages []string
+	for _, err := range q.Errors() {
+		FullError(err)
+		messages = append(messages, err.Error())
+	}
+	message := strings.Join(messages, "\n")
+	if message == "" {
+		message = tr.Tr.Get("Object was not downloaded")
+	}
+
+	failed := 0
+	for _, p := range missing {
+		if waiting[p.Oid] == 0 {
+			continue
+		}
+		waiting[p.Oid]--
+		if cfg.LFSObjectExists(p.Oid, p.Size) {
+			r.done(p.Oid)
+		} else {
+			r.failed(p.Oid, message)
+			failed++
+		}
+	}
+	r.batch(failed)
+}

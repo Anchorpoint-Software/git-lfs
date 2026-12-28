@@ -932,3 +932,146 @@ begin_test "fetch --stdin requires -I or -X"
 )
 end_test
 
+
+# Creates a repository whose remote holds "a.dat", "b.dat" and "c.dat" while
+# the local store is empty.
+setup_stdin_pointer_repo() {
+  local name="$1"
+  setup_remote_repo "$name"
+  clone_repo "$name" "$name"
+
+  git lfs track "*.dat"
+  printf "first" > a.dat
+  printf "second" > b.dat
+  printf "third" > c.dat
+  git add .gitattributes a.dat b.dat c.dat
+  git commit -m "add files"
+  git push origin main
+
+  rm -rf .git/lfs/objects
+}
+
+# Prints one record of the --stdin-pointer input: path, blob id, oid, size.
+stdin_pointer() {
+  local path="$1"
+  local contents="$2"
+  printf "%s\n%s\n%s\n%d\n" "$path" "$(git rev-parse --verify -q ":$path" || echo 0)" \
+    "$(calc_oid "$contents")" "${#contents}"
+}
+
+# Waits until the file has at least the given number of "batch" events.
+wait_for_batches() {
+  local file="$1"
+  local count="$2"
+  local i
+  for i in $(seq 1 300); do
+    [ "$(grep -c '"event":"batch"' "$file")" -ge "$count" ] && return 0
+    sleep 0.2
+  done
+  echo >&2 "fatal: no $count batch events in $file"
+  return 1
+}
+
+begin_test "fetch --stdin-pointer --batch: two batches"
+(
+  set -e
+  setup_stdin_pointer_repo "$reponame-stdin-batches"
+
+  {
+    stdin_pointer a.dat "first"
+    echo "flush"
+    stdin_pointer b.dat "second"
+    echo "flush"
+  } | git lfs fetch --stdin-pointer --batch 2>&1 | tee fetch.log
+
+  [ "0" -eq "${PIPESTATUS[1]}" ]
+  assert_local_object "$(calc_oid "first")" 5
+  assert_local_object "$(calc_oid "second")" 6
+)
+end_test
+
+begin_test "fetch --stdin-pointer --batch --report"
+(
+  set -e
+  setup_stdin_pointer_repo "$reponame-stdin-report"
+
+  first_oid="$(calc_oid "first")"
+  unknown_oid="$(calc_oid "unknown")"
+  third_oid="$(calc_oid "third")"
+
+  # The second batch is only written once the first one has been answered, so
+  # this also checks that each line is flushed while the process keeps running.
+  : > report.log
+  {
+    stdin_pointer a.dat "first"
+    stdin_pointer unknown.dat "unknown"
+    echo "flush"
+    wait_for_batches report.log 1
+    cp report.log first-batch.log
+    stdin_pointer c.dat "third"
+    stdin_pointer c.dat "third"
+    echo "flush"
+  } | git lfs fetch --stdin-pointer --batch --report > report.log 2> fetch.log
+
+  [ "0" -eq "${PIPESTATUS[1]}" ]
+
+  grep -v '"event":"progress"' first-batch.log > first.log
+  [ "3" -eq "$(wc -l < first.log)" ]
+  grep "^{\"event\":\"done\",\"oid\":\"$first_oid\"}$" first.log
+  grep "^{\"event\":\"failed\",\"oid\":\"$unknown_oid\",\"message\":\".*does not exist.*\"}$" first.log
+  [ '{"event":"batch","failed":1}' = "$(tail -n 1 first.log)" ]
+  grep "^{\"event\":\"progress\",\"oid\":\"$first_oid\",\"done\":5,\"size\":5}$" first-batch.log
+
+  grep -v '"event":"progress"' report.log | tail -n +4 > second.log
+  [ "3" -eq "$(wc -l < second.log)" ]
+  [ "2" -eq "$(grep -c "^{\"event\":\"done\",\"oid\":\"$third_oid\"}$" second.log)" ]
+  [ '{"event":"batch","failed":0}' = "$(tail -n 1 second.log)" ]
+
+  # nothing but events on stdout
+  [ "0" -eq "$(grep -vc '^{"event":.*}$' report.log)" ]
+
+  assert_local_object "$first_oid" 5
+  assert_local_object "$third_oid" 5
+  refute_local_object "$unknown_oid"
+)
+end_test
+
+begin_test "fetch --report: an object that is already here"
+(
+  set -e
+  setup_stdin_pointer_repo "$reponame-stdin-present"
+  git lfs fetch
+  first_oid="$(calc_oid "first")"
+  assert_local_object "$first_oid" 5
+
+  # no server is listening there, so any request would fail
+  git config lfs.url "http://127.0.0.1:1/nothing"
+
+  {
+    stdin_pointer a.dat "first"
+    echo "flush"
+  } | GIT_TRACE=1 git lfs fetch --stdin-pointer --batch --report > report.log 2> fetch.log
+
+  [ "0" -eq "${PIPESTATUS[1]}" ]
+  printf '{"event":"done","oid":"%s"}\n{"event":"batch","failed":0}\n' "$first_oid" > expected.log
+  diff -u expected.log report.log
+  grep "tq: sending batch" fetch.log && exit 1
+  grep "HTTP: " fetch.log && exit 1 || true
+)
+end_test
+
+begin_test "fetch --report requires --stdin-pointer"
+(
+  set -e
+  cd clone
+
+  set +e
+  git lfs fetch --report > report.log 2> fetch.log
+  res=$?
+  set -e
+
+  [ "0" -ne "$res" ]
+  [ ! -s report.log ]
+  grep "\-\-report requires \-\-stdin-pointer" fetch.log
+)
+end_test

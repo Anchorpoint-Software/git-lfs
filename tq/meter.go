@@ -36,6 +36,10 @@ type Meter struct {
 	updates           chan *tasklog.Update
 	cfg               *config.Configuration
 
+	// OnFileBytes, if set, receives the number of bytes read so far of a
+	// file. It is called concurrently by the transfer workers.
+	OnFileBytes func(name string, read int64)
+
 	DryRun    bool
 	Logger    *tools.SyncWriter
 	Direction Direction
@@ -151,6 +155,10 @@ func (m *Meter) TransferBytes(direction, name string, read, total int64, current
 	}
 
 	defer m.update(false)
+
+	if m.OnFileBytes != nil {
+		m.OnFileBytes(name, read)
+	}
 
 	now := time.Now()
 	since := now.Sub(m.lastAvg)

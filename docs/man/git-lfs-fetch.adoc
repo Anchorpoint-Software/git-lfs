@@ -47,6 +47,41 @@ This does not update the working copy.
 `--json`::
 `-j`::
   Give the output in a stable JSON format for scripts.
+`--stdin-pointer`::
+`-s`::
+  Download the objects described on standard input instead of those of a ref.
+  Each object takes four lines: path, blob ID, object ID (SHA-256) and size.
+`--batch`::
+`-b`::
+  With `--stdin-pointer`, collect objects and download them together when a line
+  `flush` is read. Any number of batches may follow each other. Objects which
+  are not followed by `flush` are not downloaded.
+`--report`::
+  With `--stdin-pointer`, report the result on standard output. See
+  <<_report_format>>. Cannot be combined with `--json`, `--dry-run` or
+  `--prune`.
+
+== REPORT FORMAT
+
+With `--report`, standard output carries only the following lines, each a JSON
+object which is written out at once. All other messages go to standard error.
+
+....
+{"event":"progress","oid":"<sha256>","done":1048576,"size":4600000000}
+{"event":"done","oid":"<sha256>"}
+{"event":"failed","oid":"<sha256>","message":"<error>"}
+{"event":"batch","failed":0}
+....
+
+For each object of a batch there is exactly one `done` or `failed` line, also
+when several objects share an object ID, and a `batch` line with the number of
+failed objects follows them. `progress` lines report the bytes read of an object
+so far, at most five times a second per object. The `message` of a `failed` line
+holds all errors of the batch. Without `--batch`, each object is a batch of its
+own.
+
+A failed object does not end the command, and the exit status does not reflect
+it. The command ends when standard input is closed.
 
 == INCLUDE AND EXCLUDE
 
