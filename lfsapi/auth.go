@@ -26,6 +26,7 @@ var (
 func (c *Client) DoWithAuth(remote string, access creds.Access, req *http.Request) (*http.Response, error) {
 	count := 0
 	res, err := c.doWithAuth(remote, &count, access, req, nil)
+	err = limitAuth(req, res, err)
 
 	if errors.IsAuthError(err) {
 		if len(req.Header.Get("Authorization")) == 0 {
@@ -47,7 +48,16 @@ func (c *Client) DoWithAuth(remote string, access creds.Access, req *http.Reques
 // an authorization error.
 func (c *Client) DoWithAuthNoRetry(remote string, access creds.Access, req *http.Request) (*http.Response, error) {
 	count := 0
-	return c.doWithAuth(remote, &count, access, req, nil)
+	res, err := c.doWithAuth(remote, &count, access, req, nil)
+	return res, limitAuth(req, res, err)
+}
+
+// DoAuthorized sends a request which already carries its authorization. The
+// server refusing it counts against the same limit as in DoWithAuth.
+func (c *Client) DoAuthorized(req *http.Request) (*http.Response, error) {
+	res, err := c.Do(req)
+	countRefusal(req, res)
+	return res, limitAuth(req, res, err)
 }
 
 // DoAPIRequestWithAuth sends an HTTP request to get an HTTP response similarly
@@ -65,6 +75,8 @@ func (c *Client) doWithAuth(remote string, count *int, access creds.Access, req 
 		return nil, fmt.Errorf("too many authentication attempts")
 	}
 
+	// Kept in the context, so it must exist before a redirect copies that.
+	authRefusals(req)
 	req.Header = c.client.ExtraHeadersFor(req)
 
 	credWrapper, err := c.getCreds(remote, access, req)
@@ -105,7 +117,9 @@ func (c *Client) doWithAuth(remote string, count *int, access creds.Access, req 
 
 func (c *Client) doWithCreds(req *http.Request, count *int, credWrapper creds.CredentialHelperWrapper, access creds.Access, via []*http.Request) (*http.Response, error) {
 	if access.Mode() == creds.NegotiateAccess {
-		return c.doWithNegotiate(req, credWrapper)
+		res, err := c.doWithNegotiate(req, credWrapper)
+		countRefusal(req, res)
+		return res, err
 	}
 
 	req.Header.Set("User-Agent", lfshttp.UserAgent)
@@ -117,6 +131,7 @@ func (c *Client) doWithCreds(req *http.Request, count *int, credWrapper creds.Cr
 
 	redirectedReq, res, err := c.client.DoWithRedirect(client, req, "", via)
 	if err != nil || res != nil {
+		countRefusal(req, res)
 		return res, err
 	}
 

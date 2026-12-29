@@ -74,6 +74,15 @@ func getTransferManifestOperationRemote(operation, remote string) tq.Manifest {
 	return tqManifest[k]
 }
 
+// forgetTransferManifest makes the next call of
+// getTransferManifestOperationRemote create a new manifest.
+func forgetTransferManifest(operation, remote string) {
+	global.Lock()
+	defer global.Unlock()
+
+	delete(tqManifest, fmt.Sprintf("%s.%s", operation, remote))
+}
+
 func getAPIClient() *lfsapi.Client {
 	global.Lock()
 	defer global.Unlock()

@@ -47,6 +47,56 @@ This does not update the working copy.
 `--json`::
 `-j`::
   Give the output in a stable JSON format for scripts.
+`--stdin-pointer`::
+`-s`::
+  Download the objects described on standard input instead of those of a ref.
+  Each object takes four lines: path, blob ID, object ID (SHA-256) and size.
+`--batch`::
+`-b`::
+  With `--stdin-pointer`, collect objects and download them together when a line
+  `flush` is read. Any number of batches may follow each other. Objects which
+  are not followed by `flush` are not downloaded.
+`--report`::
+  With `--stdin-pointer`, report the result on standard output. See
+  <<_report_format>>. Cannot be combined with `--json`, `--dry-run`,
+  `--prune` or `--refetch`.
+
+== REPORT FORMAT
+
+With `--report`, standard output carries only the following lines, each a JSON
+object which is written out at once. All other messages go to standard error.
+
+....
+{"event":"progress","oid":"<sha256>","done":1048576,"size":4600000000}
+{"event":"done","oid":"<sha256>"}
+{"event":"failed","oid":"<sha256>","message":"<error>","status":404}
+{"event":"batch","failed":0}
+....
+
+For each object of a batch there is exactly one `done` or `failed` line, also
+when several objects share an object ID, and a `batch` line with the number of
+failed objects follows them. `progress` lines report the bytes read of an object
+so far, at most five times a second per object. The `message` of a `failed` line
+holds the error of that object, or, if it has none of its own, the errors of the
+batch which belong to no object, shortened to 2 KB. A size of 0 is only accepted
+for the empty object; other objects of size 0 are requested like any other.
+`status` is the HTTP status behind the message and is missing when none is
+known, as for network errors. `done` is only reported for an object whose file in
+the local storage has the expected size.
+Without `--batch`, each object is a batch of its own.
+
+A request is given up when the server has answered it with status 401 for the
+fifth time, counting repeats, redirects and authentication stages. This also
+applies without `--report`. If no credentials are found for a server which asks
+for them, the object fails at once, with status 401.
+
+A download or upload link which answers 401 although there are no credentials to
+add, such as a link with its own `?token=` or an `authenticated` one, is
+requested five times unchanged. No new link is asked for, and the object fails
+with status 401.
+
+A failed object does not end the command, and the exit status does not reflect
+it. The command ends when standard input is closed.
 
 == INCLUDE AND EXCLUDE
 

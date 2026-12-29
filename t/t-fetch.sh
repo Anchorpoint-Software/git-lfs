@@ -932,3 +932,300 @@ begin_test "fetch --stdin requires -I or -X"
 )
 end_test
 
+
+# Creates a repository whose remote holds "a.dat", "b.dat" and "c.dat" while
+# the local store is empty.
+setup_stdin_pointer_repo() {
+  local name="$1"
+  setup_remote_repo "$name"
+  clone_repo "$name" "$name"
+
+  git lfs track "*.dat"
+  printf "first" > a.dat
+  printf "second" > b.dat
+  printf "third" > c.dat
+  git add .gitattributes a.dat b.dat c.dat
+  git commit -m "add files"
+  git push origin main
+
+  rm -rf .git/lfs/objects
+}
+
+# Prints one record of the --stdin-pointer input: path, blob id, oid, size.
+stdin_pointer() {
+  local path="$1"
+  local contents="$2"
+  printf "%s\n%s\n%s\n%d\n" "$path" "$(git rev-parse --verify -q ":$path" || echo 0)" \
+    "$(calc_oid "$contents")" "${#contents}"
+}
+
+# Waits until the file has at least the given number of "batch" events.
+wait_for_batches() {
+  local file="$1"
+  local count="$2"
+  local i
+  for i in $(seq 1 300); do
+    [ "$(grep -c '"event":"batch"' "$file")" -ge "$count" ] && return 0
+    sleep 0.2
+  done
+  echo >&2 "fatal: no $count batch events in $file"
+  return 1
+}
+
+begin_test "fetch --stdin-pointer --batch: two batches"
+(
+  set -e
+  setup_stdin_pointer_repo "$reponame-stdin-batches"
+
+  {
+    stdin_pointer a.dat "first"
+    echo "flush"
+    stdin_pointer b.dat "second"
+    echo "flush"
+  } | git lfs fetch --stdin-pointer --batch 2>&1 | tee fetch.log
+
+  [ "0" -eq "${PIPESTATUS[1]}" ]
+  assert_local_object "$(calc_oid "first")" 5
+  assert_local_object "$(calc_oid "second")" 6
+)
+end_test
+
+begin_test "fetch --stdin-pointer --batch --report"
+(
+  set -e
+  setup_stdin_pointer_repo "$reponame-stdin-report"
+
+  first_oid="$(calc_oid "first")"
+  unknown_oid="$(calc_oid "unknown")"
+  third_oid="$(calc_oid "third")"
+
+  # The second batch is only written once the first one has been answered, so
+  # this also checks that each line is flushed while the process keeps running.
+  : > report.log
+  {
+    stdin_pointer a.dat "first"
+    stdin_pointer unknown.dat "unknown"
+    echo "flush"
+    wait_for_batches report.log 1
+    cp report.log first-batch.log
+    stdin_pointer c.dat "third"
+    stdin_pointer c.dat "third"
+    echo "flush"
+  } | git lfs fetch --stdin-pointer --batch --report > report.log 2> fetch.log
+
+  [ "0" -eq "${PIPESTATUS[1]}" ]
+
+  grep -v '"event":"progress"' first-batch.log > first.log
+  [ "3" -eq "$(wc -l < first.log)" ]
+  grep "^{\"event\":\"done\",\"oid\":\"$first_oid\"}$" first.log
+  grep "^{\"event\":\"failed\",\"oid\":\"$unknown_oid\",\"message\":\".*does not exist.*\",\"status\":404}$" first.log
+  [ '{"event":"batch","failed":1}' = "$(tail -n 1 first.log)" ]
+  grep "^{\"event\":\"progress\",\"oid\":\"$first_oid\",\"done\":5,\"size\":5}$" first-batch.log
+
+  grep -v '"event":"progress"' report.log | tail -n +4 > second.log
+  [ "3" -eq "$(wc -l < second.log)" ]
+  [ "2" -eq "$(grep -c "^{\"event\":\"done\",\"oid\":\"$third_oid\"}$" second.log)" ]
+  [ '{"event":"batch","failed":0}' = "$(tail -n 1 second.log)" ]
+
+  # nothing but events on stdout
+  [ "0" -eq "$(grep -vc '^{"event":.*}$' report.log)" ]
+
+  assert_local_object "$first_oid" 5
+  assert_local_object "$third_oid" 5
+  refute_local_object "$unknown_oid"
+)
+end_test
+
+begin_test "fetch --report: an object that is already here"
+(
+  set -e
+  setup_stdin_pointer_repo "$reponame-stdin-present"
+  git lfs fetch
+  first_oid="$(calc_oid "first")"
+  assert_local_object "$first_oid" 5
+
+  # no server is listening there, so any request would fail
+  git config lfs.url "http://127.0.0.1:1/nothing"
+
+  {
+    stdin_pointer a.dat "first"
+    echo "flush"
+  } | GIT_TRACE=1 git lfs fetch --stdin-pointer --batch --report > report.log 2> fetch.log
+
+  [ "0" -eq "${PIPESTATUS[1]}" ]
+  printf '{"event":"done","oid":"%s"}\n{"event":"batch","failed":0}\n' "$first_oid" > expected.log
+  diff -u expected.log report.log
+  grep "tq: running as batched queue" fetch.log && exit 1
+  grep "tq: sending batch" fetch.log && exit 1
+  grep "HTTP: " fetch.log && exit 1 || true
+)
+end_test
+
+begin_test "fetch --report: every failed object has its own message"
+(
+  set -e
+  setup_stdin_pointer_repo "$reponame-stdin-errors"
+
+  # the test server answers the first downloads of this content with status 500
+  broken="storage-download-retry"
+  printf "%s" "$broken" > d.dat
+  git add d.dat
+  git commit -m "add d.dat"
+  git push origin main
+  rm -rf .git/lfs/objects
+  git config lfs.transfer.maxretries 1
+
+  first_oid="$(calc_oid "first")"
+  broken_oid="$(calc_oid "$broken")"
+  unknown_oid="$(calc_oid "unknown")"
+  zero_oid="$(calc_oid "zero")"
+  empty_oid="$(calc_oid "")"
+
+  : > report.log
+  {
+    stdin_pointer a.dat "first"
+    stdin_pointer unknown.dat "unknown"
+    stdin_pointer d.dat "$broken"
+    stdin_pointer unknown-again.dat "unknown"
+    stdin_pointer copy-of-a.dat "first"
+    stdin_pointer empty.dat ""
+    # size 0 although the ID is not that of the empty object
+    printf "zero.dat\n0\n%s\n0\n" "$zero_oid"
+    echo "flush"
+    wait_for_batches report.log 1
+    stdin_pointer a.dat "first"
+    stdin_pointer copy-of-a.dat "first"
+    echo "flush"
+  } | git lfs fetch --stdin-pointer --batch --report > report.log 2> fetch.log
+
+  [ "0" -eq "${PIPESTATUS[1]}" ]
+  grep -v '"event":"progress"' report.log > events.log
+  head -n 8 events.log > first.log
+  tail -n +9 events.log > second.log
+
+  [ "2" -eq "$(grep -c "\"done\",\"oid\":\"$first_oid\"" first.log)" ]
+  [ "1" -eq "$(grep -c "\"done\",\"oid\":\"$empty_oid\"" first.log)" ]
+
+  grep "\"failed\",\"oid\":\"$unknown_oid\"" first.log > unknown.log
+  [ "2" -eq "$(wc -l < unknown.log)" ]
+  [ "2" -eq "$(grep -c "$unknown_oid\] Object $unknown_oid does not exist" unknown.log)" ]
+  grep -e "$broken_oid" -e "$zero_oid" unknown.log && exit 1
+
+  grep "\"failed\",\"oid\":\"$broken_oid\"" first.log > broken.log
+  [ "1" -eq "$(wc -l < broken.log)" ]
+  grep "storage/$broken_oid" broken.log
+  grep -e "$unknown_oid" -e "$zero_oid" -e "does not exist" broken.log && exit 1
+
+  grep "\"failed\",\"oid\":\"$zero_oid\",\"message\":\".*$zero_oid\] Object $zero_oid does not exist" first.log
+  [ '{"event":"batch","failed":4}' = "$(tail -n 1 first.log)" ]
+  [ "2" -eq "$(grep -c '"status":404}$' unknown.log)" ]
+  grep '"status":500}$' broken.log
+
+  printf '{"event":"done","oid":"%s"}\n{"event":"done","oid":"%s"}\n{"event":"batch","failed":0}\n' \
+    "$first_oid" "$first_oid" > expected.log
+  diff -u expected.log second.log
+)
+end_test
+
+begin_test "fetch --report without --batch: flush is not a separator"
+(
+  set -e
+  setup_stdin_pointer_repo "$reponame-stdin-unbatched"
+  first_oid="$(calc_oid "first")"
+
+  printf "flush\n0\n%s\n5\n" "$first_oid" |
+    git lfs fetch --stdin-pointer --report > report.log 2> fetch.log
+
+  grep -v '"event":"progress"' report.log > events.log
+  printf '{"event":"done","oid":"%s"}\n{"event":"batch","failed":0}\n' "$first_oid" > expected.log
+  diff -u expected.log events.log
+)
+end_test
+
+begin_test "fetch --report: refused credentials end the request"
+(
+  set -e
+  setup_stdin_pointer_repo "$reponame-stdin-auth"
+  first_oid="$(calc_oid "first")"
+
+  # a helper which always answers, with a password the server answers with 401
+  git config --replace-all credential.helper ""
+  git config --add credential.helper '!f() { test "$1" = get && printf "username=user\npassword=rejected\n"; :; }; f'
+
+  set +e
+  {
+    stdin_pointer a.dat "first"
+    echo "flush"
+  } | GIT_TRACE=1 timeout 60 git lfs fetch --stdin-pointer --batch --report > report.log 2> fetch.log
+  res=${PIPESTATUS[1]}
+  set -e
+
+  [ "0" -eq "$res" ]
+  grep "^{\"event\":\"failed\",\"oid\":\"$first_oid\",\"message\":\".*too many authentication attempts.*\",\"status\":401}$" report.log
+  grep '{"event":"batch","failed":1}' report.log
+  requests="$(grep -c "HTTP: POST" fetch.log)"
+  [ "$requests" -le 5 ]
+)
+end_test
+
+begin_test "fetch --report: done only for a complete object"
+(
+  set -e
+  setup_stdin_pointer_repo "$reponame-stdin-truncated"
+  first_oid="$(calc_oid "first")"
+
+  # a truncated object which cannot be replaced
+  dir=".git/lfs/objects/${first_oid:0:2}/${first_oid:2:2}"
+  mkdir -p "$dir"
+  printf "fi" > "$dir/$first_oid"
+  chmod a-w "$dir/$first_oid"
+
+  {
+    stdin_pointer a.dat "first"
+    echo "flush"
+  } | git lfs fetch --stdin-pointer --batch --report > report.log 2> fetch.log
+  chmod u+w "$dir/$first_oid"
+
+  # Only Windows refuses to replace a read-only file.
+  if [ "$IS_WINDOWS" -eq 1 ]; then
+    grep "^{\"event\":\"failed\",\"oid\":\"$first_oid\",\"message\":\".*incomplete\"}$" report.log
+    grep '{"event":"batch","failed":1}' report.log
+  else
+    grep "\"done\",\"oid\":\"$first_oid\"" report.log
+    assert_local_object "$first_oid" 5
+  fi
+)
+end_test
+
+begin_test "fetch --report: neither a download nor an error for an object"
+(
+  set -e
+  setup_stdin_pointer_repo "$reponame-stdin-no-action"
+  oid="$(calc_oid "batch-no-action")"
+
+  {
+    stdin_pointer a.dat "batch-no-action"
+    echo "flush"
+  } | git lfs fetch --stdin-pointer --batch --report > report.log 2> fetch.log
+
+  printf '{"event":"failed","oid":"%s","message":"[%s] Object is missing on the server","status":404}\n{"event":"batch","failed":1}\n' \
+    "$oid" "$oid" > expected.log
+  diff -u expected.log report.log
+)
+end_test
+
+begin_test "fetch --report requires --stdin-pointer"
+(
+  set -e
+  cd clone
+
+  set +e
+  git lfs fetch --report > report.log 2> fetch.log
+  res=$?
+  set -e
+
+  [ "0" -ne "$res" ]
+  [ ! -s report.log ]
+  grep "\-\-report requires \-\-stdin-pointer" fetch.log
+)
+end_test

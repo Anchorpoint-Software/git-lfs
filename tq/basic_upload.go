@@ -98,6 +98,10 @@ func (a *basicUploadAdapter) DoTransfer(ctx interface{}, t *Transfer, cb Progres
 	req = a.apiClient.LogRequest(req, "lfs.data.upload")
 	res, err := a.makeRequest(t, req)
 	if err != nil {
+		if lfsapi.IsTooManyAuthAttempts(err) {
+			return err
+		}
+
 		if errors.IsUnprocessableEntityError(err) {
 			// If we got an HTTP 422, we do _not_ want to retry the
 			// request later below, because it is likely that the

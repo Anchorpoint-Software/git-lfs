@@ -60,7 +60,7 @@ var (
 		"status-batch-403", "status-batch-404", "status-batch-410", "status-batch-422", "status-batch-500",
 		"status-storage-403", "status-storage-404", "status-storage-410", "status-storage-422", "status-storage-500", "status-storage-503",
 		"status-batch-resume-206", "batch-resume-fail-fallback", "return-expired-action", "return-expired-action-forever", "return-invalid-size",
-		"object-authenticated", "storage-download-retry", "storage-upload-retry", "storage-upload-retry-later", "storage-upload-retry-later-no-header", "unknown-oid",
+		"object-authenticated", "storage-download-retry", "storage-upload-retry", "storage-upload-retry-later", "storage-upload-retry-later-no-header", "unknown-oid", "batch-no-action",
 		"send-verify-action", "send-deprecated-links", "redirect-storage-upload", "storage-compress", "batch-hash-algo-empty", "batch-hash-algo-invalid",
 		"auth-bearer", "auth-multistage",
 	}
@@ -527,6 +527,12 @@ func lfsBatchHandler(w http.ResponseWriter, r *http.Request, id, repo string) {
 		case "status-batch-500":
 			o.Err = &lfsError{Code: 500, Message: "welp"}
 		default: // regular 200 response
+			if handler == "batch-no-action" {
+				// neither an error nor anything to download
+				o.Err = nil
+				addAction = false
+			}
+
 			if handler == "return-invalid-size" {
 				o.Size = -1
 			}
@@ -1700,6 +1706,12 @@ func skipIfBadAuth(w http.ResponseWriter, r *http.Request, id string) bool {
 
 	switch authtype {
 	case "Basic":
+		if cred == "rejected" {
+			// asks again for credentials, however often they are wrong
+			w.Header().Add(authHeader, wantedAuth)
+			w.WriteHeader(401)
+			return true
+		}
 		switch user {
 		case "user":
 			if cred == "pass" {

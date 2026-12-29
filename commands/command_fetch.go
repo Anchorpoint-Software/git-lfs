@@ -3,6 +3,7 @@ package commands
 import (
 	"bufio"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -12,9 +13,11 @@ import (
 
 	"github.com/git-lfs/git-lfs/v3/errors"
 	"github.com/git-lfs/git-lfs/v3/filepathfilter"
+	"github.com/git-lfs/git-lfs/v3/fs"
 	"github.com/git-lfs/git-lfs/v3/git"
 	"github.com/git-lfs/git-lfs/v3/lfs"
 	"github.com/git-lfs/git-lfs/v3/tasklog"
+	"github.com/git-lfs/git-lfs/v3/tools"
 	"github.com/git-lfs/git-lfs/v3/tq"
 	"github.com/git-lfs/git-lfs/v3/tr"
 	"github.com/rubyist/tracerx"
@@ -31,6 +34,7 @@ var (
 	fetchPlaceholderArg         bool
 	fetchStdinArg               bool
 	fetchBatchArg               bool
+	fetchReportArg              bool
 	fetchIncludeExcludeStdinArg bool
 )
 
@@ -151,6 +155,15 @@ func fetchCommand(cmd *cobra.Command, args []string) {
 		Exit(tr.Tr.Get("Cannot combine --json with --prune"))
 	}
 
+	if fetchReportArg {
+		if !fetchStdinArg {
+			Exit(tr.Tr.Get("--report requires --stdin-pointer"))
+		}
+		if fetchJsonArg || fetchDryRunArg || fetchPruneArg || fetchRefetchArg {
+			Exit(tr.Tr.Get("Cannot combine --report with --json, --dry-run, --prune or --refetch"))
+		}
+	}
+
 	success := true
 	include, exclude, includeStdin, excludeStdin := getIncludeExcludeArgs(cmd)
 	fetchPruneCfg := lfs.NewFetchPruneConfig(cfg.Git)
@@ -186,6 +199,19 @@ func fetchCommand(cmd *cobra.Command, args []string) {
 		}
 
 	} else if fetchStdinArg {
+		reporter := newFetchReporter(os.Stdout)
+		fetchStdinPointers := func(pointers []*lfs.WrappedPointer) {
+			if fetchReportArg {
+				fetchReported(pointers, reporter)
+			} else {
+				s := fetch(pointers, watcher)
+				success = success && s
+			}
+			// A queue shuts down the pure SSH connection of its manifest
+			// when it finishes, so the next one needs a new manifest.
+			forgetTransferManifest("download", cfg.Remote())
+		}
+
 		scanner := bufio.NewScanner(os.Stdin)
 		wrappedPointers := make([]*lfs.WrappedPointer, 0)
 		for {
@@ -193,10 +219,14 @@ func fetchCommand(cmd *cobra.Command, args []string) {
 				break
 			}
 			path := scanner.Text()
-			if path == "flush" {
-				s := fetch(wrappedPointers, watcher)
-				success = success && s
+			// Without --batch there is nothing to separate, and --report
+			// must not answer with an empty batch.
+			if path == "flush" && (fetchBatchArg || !fetchReportArg) {
+				fetchStdinPointers(wrappedPointers)
 				wrappedPointers = make([]*lfs.WrappedPointer, 0)
+				if fetchBatchArg {
+					continue
+				}
 			}
 
 			if !scanner.Scan() {
@@ -223,8 +253,7 @@ func fetchCommand(cmd *cobra.Command, args []string) {
 			wrappedPointer := &lfs.WrappedPointer{Name: path, Pointer: p, Sha1: oid}
 
 			if !fetchBatchArg {
-				s := fetch([]*lfs.WrappedPointer{wrappedPointer}, watcher)
-				success = success && s
+				fetchStdinPointers([]*lfs.WrappedPointer{wrappedPointer})
 			} else {
 				wrappedPointers = append(wrappedPointers, wrappedPointer)
 			}
@@ -483,7 +512,7 @@ func scanAll() []*lfs.WrappedPointer {
 // Fetch
 // Returns true if all completed with no errors, false if errors were written to stderr/log
 func fetch(allPointers []*lfs.WrappedPointer, watcher *fetchWatcher) bool {
-	pointersToFetch, meter := pointersToFetch(allPointers, watcher)
+	pointersToFetch, meter, _ := pointersToFetch(allPointers, watcher, os.Stdout)
 	q := newDownloadQueue(
 		getTransferManifestOperationRemote("download", cfg.Remote()),
 		cfg.Remote(), tq.WithProgress(meter), tq.DryRun(fetchDryRunArg),
@@ -522,8 +551,10 @@ func fetch(allPointers []*lfs.WrappedPointer, watcher *fetchWatcher) bool {
 	return ok
 }
 
-func pointersToFetch(allPointers []*lfs.WrappedPointer, watcher *fetchWatcher) ([]*lfs.WrappedPointer, *tq.Meter) {
-	logger := tasklog.NewLogger(os.Stdout,
+// pointersToFetch returns the pointers whose objects have to be downloaded, and
+// a progress meter for them which writes to progressSink.
+func pointersToFetch(allPointers []*lfs.WrappedPointer, watcher *fetchWatcher, progressSink io.Writer) ([]*lfs.WrappedPointer, *tq.Meter, *tasklog.Logger) {
+	logger := tasklog.NewLogger(progressSink,
 		tasklog.ForceProgress(cfg.ForceProgress()),
 	)
 	meter := buildProgressMeter(hasToPrintTransfers(), tq.Download)
@@ -539,13 +570,15 @@ func pointersToFetch(allPointers []*lfs.WrappedPointer, watcher *fetchWatcher) (
 		}
 
 		// empty files are special, we always skip them in upload/download operations
-		if p.Size == 0 {
+		// With --report, a size of 0 is believed only for the empty object, as
+		// every object is reported.
+		if p.Size == 0 && (!fetchReportArg || p.Oid == fs.EmptyObjectSHA256) {
 			continue
 		}
 
 		// no need to download objects that exist locally already, unless `--refetch` was provided
 		lfs.LinkOrCopyFromReference(cfg, p.Oid, p.Size)
-		if !fetchRefetchArg && cfg.LFSObjectExists(p.Oid, p.Size) {
+		if !fetchRefetchArg && objectInStore(p.Oid, p.Size) {
 			continue
 		}
 
@@ -553,7 +586,15 @@ func pointersToFetch(allPointers []*lfs.WrappedPointer, watcher *fetchWatcher) (
 		meter.Add(p.Size)
 	}
 
-	return pointersToFetch, meter
+	return pointersToFetch, meter, logger
+}
+
+func objectInStore(oid string, size int64) bool {
+	// LFSObjectExists takes any object of size 0 as present.
+	if size == 0 && oid != fs.EmptyObjectSHA256 {
+		return tools.FileExistsOfSize(cfg.Filesystem().ObjectPathname(oid), 0)
+	}
+	return cfg.LFSObjectExists(oid, size)
 }
 
 func init() {
@@ -569,6 +610,7 @@ func init() {
 		cmd.Flags().BoolVarP(&fetchPlaceholderArg, "placeholder", "v", false, "Fetch LFS files for placeholder (virtual) files")
 		cmd.Flags().BoolVarP(&fetchStdinArg, "stdin-pointer", "s", false, "Read LFS pointers from stdin (format: path, oid, pointer sha, size)")
 		cmd.Flags().BoolVarP(&fetchBatchArg, "batch", "b", false, "For --stdin: batch transfers until 'flush' is received")
+		cmd.Flags().BoolVar(&fetchReportArg, "report", false, "For --stdin-pointer: report each object as one line of JSON on stdout")
 		cmd.Flags().BoolVar(&fetchIncludeExcludeStdinArg, "stdin", false, "Read --include (-I) or --exclude (-X) paths from stdin (one per line, end with 'flush')")
 	})
 }

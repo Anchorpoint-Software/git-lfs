@@ -2,6 +2,7 @@ package commands
 
 import (
 	"fmt"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -62,7 +63,7 @@ func (lv *lockVerifier) Verify(ref *git.Ref) {
 		if errors.IsNotImplementedError(err) {
 			disableFor(lv.endpoint.Url)
 		} else if lv.verifyState == verifyStateUnknown || lv.verifyState == verifyStateEnabled {
-			if errors.IsAuthError(err) {
+			if errors.IsAuthError(err) || errors.HTTPStatus(err) == http.StatusUnauthorized {
 				if lv.verifyState == verifyStateUnknown {
 					Error(tr.Tr.Get("warning: Authentication error: %s", err))
 				} else if lv.verifyState == verifyStateEnabled {

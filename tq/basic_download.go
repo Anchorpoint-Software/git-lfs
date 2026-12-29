@@ -11,6 +11,7 @@ import (
 	"strconv"
 
 	"github.com/git-lfs/git-lfs/v3/errors"
+	"github.com/git-lfs/git-lfs/v3/lfsapi"
 	"github.com/git-lfs/git-lfs/v3/tools"
 	"github.com/git-lfs/git-lfs/v3/tr"
 	"github.com/rubyist/tracerx"
@@ -134,6 +135,10 @@ func (a *basicDownloadAdapter) download(t *Transfer, cb ProgressCallback, authOk
 	req = a.apiClient.LogRequest(req, "lfs.data.download")
 	res, err := a.makeRequest(t, req)
 	if err != nil {
+		if lfsapi.IsTooManyAuthAttempts(err) {
+			return err
+		}
+
 		if res == nil {
 			// We encountered a network or similar error which caused us
 			// to not receive a response at all.

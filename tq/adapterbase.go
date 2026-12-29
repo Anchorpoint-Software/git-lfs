@@ -226,7 +226,7 @@ func (a *adapterBase) newHTTPRequest(method string, rel *Action) (*http.Request,
 
 func (a *adapterBase) doHTTP(t *Transfer, req *http.Request) (*http.Response, error) {
 	if t.Authenticated {
-		return a.apiClient.Do(req)
+		return a.apiClient.DoAuthorized(req)
 	}
 	endpoint := endpointURL(req.URL.String(), t.Oid)
 	return a.apiClient.DoWithAuthNoRetry(a.remote, a.apiClient.Endpoints.AccessFor(endpoint), req)

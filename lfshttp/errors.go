@@ -123,5 +123,5 @@ func defaultError(res *http.Response) error {
 		msg = tr.Tr.Get("Server error %s from HTTP %d", res.Request.URL, res.StatusCode)
 	}
 
-	return errors.New(msg)
+	return &ClientError{Message: msg, response: res}
 }
