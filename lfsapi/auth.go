@@ -1,7 +1,6 @@
 package lfsapi
 
 import (
-	"context"
 	"encoding/base64"
 	"fmt"
 	"net/http"
@@ -16,28 +15,22 @@ import (
 	"github.com/rubyist/tracerx"
 )
 
-var (
-	defaultEndpointFinder  = NewEndpointFinder(nil)
-	defaultMaxAuthAttempts = 3
-)
+var defaultEndpointFinder = NewEndpointFinder(nil)
 
 // DoWithAuth sends an HTTP request to get an HTTP response. It attempts to add
 // authentication from netrc or git's credential helpers if necessary,
 // supporting basic authentication.
 func (c *Client) DoWithAuth(remote string, access creds.Access, req *http.Request) (*http.Response, error) {
-	count := 0
-	res, err := c.doWithAuth(remote, &count, access, req, nil)
+	worthRepeating := c.AuthRetry(access, req)
+	res, err := c.doWithAuth(remote, access, req, nil)
 
-	if errors.IsAuthError(err) {
-		if len(req.Header.Get("Authorization")) == 0 {
-			// This case represents a rejected request that
-			// should have been authenticated but wasn't. Do
-			// not count this against our redirection
-			// maximum.
-			newAccess := c.Endpoints.AccessFor(access.URL())
-			tracerx.Printf("api: http response indicates %q authentication. Resubmitting...", newAccess.Mode())
-			return c.DoWithAuth(remote, newAccess, req)
-		}
+	if worthRepeating(err) {
+		// This case represents a rejected request that should have
+		// been authenticated but wasn't, or whose credentials were
+		// refused. Do not count this against our redirection maximum.
+		newAccess := c.Endpoints.AccessFor(access.URL())
+		tracerx.Printf("api: http response indicates %q authentication. Resubmitting...", newAccess.Mode())
+		return c.DoWithAuth(remote, newAccess, req)
 	}
 
 	return res, err
@@ -47,8 +40,25 @@ func (c *Client) DoWithAuth(remote string, access creds.Access, req *http.Reques
 // the same way as DoWithAuth, but will not retry the request if it fails with
 // an authorization error.
 func (c *Client) DoWithAuthNoRetry(remote string, access creds.Access, req *http.Request) (*http.Response, error) {
-	count := 0
-	return c.doWithAuth(remote, &count, access, req, nil)
+	return c.doWithAuth(remote, access, req, nil)
+}
+
+// AuthRetry is called before a request is sent with the given access. The
+// function it returns reports whether the request, having failed with the given
+// error, can fare differently when it is sent again: because the server asks for
+// another kind of authentication, or because credentials were sent and refused.
+func (c *Client) AuthRetry(access creds.Access, req *http.Request) func(error) bool {
+	state := authStateOf(req)
+	before := *state
+
+	return func(err error) bool {
+		if !errors.IsAuthError(err) {
+			return false
+		}
+
+		newAccess := c.Endpoints.AccessFor(access.URL())
+		return *state != before || newAccess.Mode() != access.Mode()
+	}
 }
 
 // DoAPIRequestWithAuth sends an HTTP request to get an HTTP response similarly
@@ -61,12 +71,8 @@ func (c *Client) DoAPIRequestWithAuth(remote string, req *http.Request) (*http.R
 	return c.DoWithAuth(remote, access, req)
 }
 
-func (c *Client) doWithAuth(remote string, count *int, access creds.Access, req *http.Request, via []*http.Request) (*http.Response, error) {
-	if *count == defaultMaxAuthAttempts {
-		return nil, tooManyAuthAttemptsError{}
-	}
-
-	refused := refusals(req)
+func (c *Client) doWithAuth(remote string, access creds.Access, req *http.Request, via []*http.Request) (*http.Response, error) {
+	state := authStateOf(req)
 	req.Header = c.client.ExtraHeadersFor(req)
 
 	credWrapper, err := c.getCreds(remote, access, req)
@@ -75,9 +81,16 @@ func (c *Client) doWithAuth(remote string, count *int, access creds.Access, req 
 	}
 	c.credContext.SetStateFields(credWrapper.Creds["state[]"])
 
-	res, err := c.doWithCreds(req, count, credWrapper, access, via)
+	res, err := c.doWithCreds(req, credWrapper, access, via)
 	if err != nil {
 		if errors.IsAuthError(err) {
+			// After a redirect to another host, the call which sent
+			// the request there has dealt with the refusal. The
+			// credentials of this call never reached that host.
+			if res != nil && res.Request != nil && res.Request.URL.Host != req.URL.Host {
+				return res, err
+			}
+
 			multistage := credWrapper.Creds.IsMultistage()
 			newMode, newModes, headers := getAuthAccess(res, access.Mode(), c.access, multistage)
 			newAccess := access.Upgrade(newMode)
@@ -88,16 +101,16 @@ func (c *Client) doWithAuth(remote string, count *int, access creds.Access, req 
 
 			if credWrapper.Creds != nil {
 				req.Header.Del("Authorization")
-				if multistage && *count < defaultMaxAuthAttempts && res != nil && res.StatusCode == 401 {
-					*count++
+				if multistage && state.stages < maxAuthStages && res != nil && res.StatusCode == 401 {
+					state.stages++
 				} else {
 					credWrapper.CredentialHelper.Reject(credWrapper.Creds)
-					*refused++
+					state.refused++
 				}
 			}
 			c.credContext.SetWWWAuthHeaders(headers)
-			if *refused >= maxRefusedCredentials {
-				return res, tooManyAuthAttemptsError{}
+			if state.refused >= maxRefusedCredentials {
+				return res, newTooManyAuthAttemptsError(res, req, err)
 			}
 		}
 	}
@@ -109,7 +122,7 @@ func (c *Client) doWithAuth(remote string, count *int, access creds.Access, req 
 	return res, err
 }
 
-func (c *Client) doWithCreds(req *http.Request, count *int, credWrapper creds.CredentialHelperWrapper, access creds.Access, via []*http.Request) (*http.Response, error) {
+func (c *Client) doWithCreds(req *http.Request, credWrapper creds.CredentialHelperWrapper, access creds.Access, via []*http.Request) (*http.Response, error) {
 	if access.Mode() == creds.NegotiateAccess {
 		return c.doWithNegotiate(req, credWrapper)
 	}
@@ -130,8 +143,7 @@ func (c *Client) doWithCreds(req *http.Request, count *int, credWrapper creds.Cr
 		return res, errors.New(tr.Tr.Get("failed to redirect request"))
 	}
 
-	redirectedReq = redirectedReq.WithContext(context.WithValue(redirectedReq.Context(), refusalsKey{}, refusals(req)))
-	return c.doWithAuth("", count, access, redirectedReq, via)
+	return c.doWithAuth("", access, redirectedReq, via)
 }
 
 // getCreds fills the authorization header for the given request if possible,

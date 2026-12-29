@@ -685,8 +685,19 @@ func (q *TransferQueue) enqueueAndCollectRetriesFor(batch batch) (batch, error) 
 	for _, o := range bRes.Objects {
 		if o.Error != nil {
 			err := errors.Wrapf(o.Error, "[%v] %v", o.Oid, o.Error.Message)
-			q.giveUp(o.Oid, err)
-			q.errorc <- attributedError{err}
+
+			q.trMutex.Lock()
+			_, requested := q.transfers[o.Oid]
+			q.trMutex.Unlock()
+			if requested {
+				q.giveUp(o.Oid, err)
+				q.errorc <- attributedError{err}
+			} else {
+				// An error which names no requested object concerns
+				// the whole batch.
+				q.errorc <- err
+			}
+
 			q.Skip(o.Size)
 			q.wait.Done()
 

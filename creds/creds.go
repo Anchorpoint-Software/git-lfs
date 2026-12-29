@@ -3,6 +3,7 @@ package creds
 import (
 	"bytes"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -35,6 +36,14 @@ type CredentialHelper interface {
 	Approve(Creds) error
 }
 
+// notFoundError says that there are no credentials for a server which asks for
+// them, so it counts as the server refusing the request.
+type notFoundError string
+
+func (e notFoundError) Error() string { return string(e) }
+
+func (notFoundError) HTTPStatus() int { return http.StatusUnauthorized }
+
 func (credWrapper *CredentialHelperWrapper) FillCreds() error {
 	creds, err := credWrapper.CredentialHelper.Fill(credWrapper.Input)
 	if creds == nil || len(creds) < 1 {
@@ -44,7 +53,7 @@ func (credWrapper *CredentialHelperWrapper) FillCreds() error {
 		} else {
 			errmsg = fmt.Sprintf("%s.", errmsg)
 		}
-		err = errors.New(errmsg)
+		err = notFoundError(errmsg)
 	}
 	credWrapper.Creds = creds
 	return err

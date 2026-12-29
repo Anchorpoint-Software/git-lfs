@@ -1341,3 +1341,32 @@ begin_test "pre-push with local path"
   git lfs fsck
 )
 end_test
+
+begin_test "pre-push with a refused password does not suggest to disable lock verification"
+(
+  set -e
+  reponame="pre-push-refused-password"
+  setup_remote_repo "$reponame"
+  clone_repo "$reponame" "$reponame"
+
+  git lfs track "*.dat"
+  echo "hi" > a.dat
+  git add .gitattributes a.dat
+  git commit -m "add a.dat"
+
+  # a helper which always answers, with a password the server answers with 401
+  git config --replace-all credential.helper ""
+  git config --add credential.helper '!f() { test "$1" = get && printf "username=user\npassword=rejected\n"; :; }; f'
+
+  set +e
+  timeout 60 git push origin main > push.log 2>&1
+  res=$?
+  set -e
+
+  cat push.log
+  [ "0" -ne "$res" ]
+  [ "124" -ne "$res" ]
+  grep "Authentication error: too many authentication attempts" push.log
+  [ "0" -eq "$(grep -c "locksverify" push.log)" ]
+)
+end_test

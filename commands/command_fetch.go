@@ -159,8 +159,8 @@ func fetchCommand(cmd *cobra.Command, args []string) {
 		if !fetchStdinArg {
 			Exit(tr.Tr.Get("--report requires --stdin-pointer"))
 		}
-		if fetchJsonArg || fetchDryRunArg || fetchPruneArg {
-			Exit(tr.Tr.Get("Cannot combine --report with --json, --dry-run or --prune"))
+		if fetchJsonArg || fetchDryRunArg || fetchPruneArg || fetchRefetchArg {
+			Exit(tr.Tr.Get("Cannot combine --report with --json, --dry-run, --prune or --refetch"))
 		}
 	}
 

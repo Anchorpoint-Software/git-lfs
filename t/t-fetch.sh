@@ -1161,7 +1161,7 @@ begin_test "fetch --report: refused credentials end the request"
   set -e
 
   [ "0" -eq "$res" ]
-  grep "^{\"event\":\"failed\",\"oid\":\"$first_oid\",\"message\":\".*too many authentication attempts\",\"status\":401}$" report.log
+  grep "^{\"event\":\"failed\",\"oid\":\"$first_oid\",\"message\":\".*too many authentication attempts.*\",\"status\":401}$" report.log
   grep '{"event":"batch","failed":1}' report.log
   requests="$(grep -c "HTTP: POST" fetch.log)"
   [ "$requests" -le 5 ]

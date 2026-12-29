@@ -224,6 +224,18 @@ func (a *adapterBase) newHTTPRequest(method string, rel *Action) (*http.Request,
 	return req, nil
 }
 
+// authRetry is called before doHTTP and reports afterwards whether sending the
+// request again can end differently. An authenticated action is sent as the
+// server gave it, so it never can.
+func (a *adapterBase) authRetry(t *Transfer, req *http.Request) func(error) bool {
+	if t.Authenticated {
+		return func(error) bool { return false }
+	}
+
+	endpoint := endpointURL(req.URL.String(), t.Oid)
+	return a.apiClient.AuthRetry(a.apiClient.Endpoints.AccessFor(endpoint), req)
+}
+
 func (a *adapterBase) doHTTP(t *Transfer, req *http.Request) (*http.Response, error) {
 	if t.Authenticated {
 		return a.apiClient.Do(req)

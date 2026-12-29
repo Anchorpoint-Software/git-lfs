@@ -58,8 +58,8 @@ This does not update the working copy.
   are not followed by `flush` are not downloaded.
 `--report`::
   With `--stdin-pointer`, report the result on standard output. See
-  <<_report_format>>. Cannot be combined with `--json`, `--dry-run` or
-  `--prune`.
+  <<_report_format>>. Cannot be combined with `--json`, `--dry-run`,
+  `--prune` or `--refetch`.
 
 == REPORT FORMAT
 
@@ -85,8 +85,10 @@ known, as for network errors. `done` is only reported for an object whose file i
 the local storage has the expected size.
 Without `--batch`, each object is a batch of its own.
 
-A request is given up after the server refused three sets of credentials for it,
-with status 401. This limit also applies without `--report`.
+A request is sent again only if the server asks for another kind of
+authentication or if it refused credentials which had been sent. It is given up
+after three refused sets of credentials, and at once if no credentials are
+found, in both cases with status 401. This also applies without `--report`.
 
 A failed object does not end the command, and the exit status does not reflect
 it. The command ends when standard input is closed.

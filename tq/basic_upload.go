@@ -98,6 +98,10 @@ func (a *basicUploadAdapter) DoTransfer(ctx interface{}, t *Transfer, cb Progres
 	req = a.apiClient.LogRequest(req, "lfs.data.upload")
 	res, err := a.makeRequest(t, req)
 	if err != nil {
+		if lfsapi.IsTooManyAuthAttempts(err) {
+			return err
+		}
+
 		if errors.IsUnprocessableEntityError(err) {
 			// If we got an HTTP 422, we do _not_ want to retry the
 			// request later below, because it is likely that the
@@ -226,8 +230,9 @@ func configureBasicUploadAdapter(m *concreteManifest) {
 }
 
 func (a *basicUploadAdapter) makeRequest(t *Transfer, req *http.Request) (*http.Response, error) {
+	worthRepeating := a.authRetry(t, req)
 	res, err := a.doHTTP(t, req)
-	if errors.IsAuthError(err) && len(req.Header.Get("Authorization")) == 0 {
+	if worthRepeating(err) {
 		// Construct a new body with just the raw file and no callbacks. Since
 		// all progress tracking happens when the net.http code copies our
 		// request body into a new request, we can safely make this request

@@ -52,6 +52,9 @@ func (a *tusUploadAdapter) DoTransfer(ctx interface{}, t *Transfer, cb ProgressC
 
 	res, err := a.doHTTP(t, req)
 	if err != nil {
+		if lfsapi.IsTooManyAuthAttempts(err) {
+			return err
+		}
 		return errors.NewRetriableError(err)
 	}
 
@@ -131,6 +134,9 @@ func (a *tusUploadAdapter) DoTransfer(ctx interface{}, t *Transfer, cb ProgressC
 	req = a.apiClient.LogRequest(req, "lfs.data.upload")
 	res, err = a.doHTTP(t, req)
 	if err != nil {
+		if lfsapi.IsTooManyAuthAttempts(err) {
+			return err
+		}
 		return errors.NewRetriableError(err)
 	}
 
