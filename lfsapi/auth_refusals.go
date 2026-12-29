@@ -10,14 +10,10 @@ import (
 	"github.com/git-lfs/git-lfs/v3/tr"
 )
 
-// maxRefusedCredentials is the number of credentials a server may refuse for
-// one request. Without a limit, a credential helper which always has an answer
-// makes a request repeat forever.
-const maxRefusedCredentials = 3
-
-// maxAuthStages is the number of answers a multistage authentication may need
-// for one request before its credentials count as refused.
-const maxAuthStages = 10
+// maxAuthRefusals is the number of times a server may answer 401 to one
+// request, its repeats, redirects and authentication stages included. Without a
+// limit, some requests are repeated forever.
+const maxAuthRefusals = 5
 
 type tooManyAuthAttemptsError struct {
 	url     string
@@ -52,22 +48,31 @@ func IsTooManyAuthAttempts(err error) bool {
 	return ok
 }
 
-// authState is what a request has been through while authenticating.
-type authState struct {
-	refused int
-	stages  int
-}
+type authRefusalsKey struct{}
 
-type authStateKey struct{}
-
-// authStateOf returns the state of a request, which the request keeps in its
-// context for as long as it is sent again, redirects included.
-func authStateOf(req *http.Request) *authState {
-	if state, ok := req.Context().Value(authStateKey{}).(*authState); ok {
-		return state
+// authRefusals returns the number of times a request was answered with 401,
+// which the request keeps in its context for as long as it is sent again.
+func authRefusals(req *http.Request) *int {
+	if count, ok := req.Context().Value(authRefusalsKey{}).(*int); ok {
+		return count
 	}
 
-	state := &authState{}
-	*req = *req.WithContext(context.WithValue(req.Context(), authStateKey{}, state))
-	return state
+	count := new(int)
+	*req = *req.WithContext(context.WithValue(req.Context(), authRefusalsKey{}, count))
+	return count
+}
+
+func countRefusal(req *http.Request, res *http.Response) {
+	if res != nil && res.StatusCode == http.StatusUnauthorized {
+		*authRefusals(req)++
+	}
+}
+
+// limitAuth returns the error of a request, or the one which ends its repeats if
+// the server has refused it for the last time.
+func limitAuth(req *http.Request, res *http.Response, err error) error {
+	if errors.IsAuthError(err) && *authRefusals(req) >= maxAuthRefusals {
+		return newTooManyAuthAttemptsError(res, req, err)
+	}
+	return err
 }

@@ -64,50 +64,52 @@ func refuse(w http.ResponseWriter) {
 	w.WriteHeader(http.StatusUnauthorized)
 }
 
+func assertGivenUp(t *testing.T, err error) {
+	require.NotNil(t, err)
+	assert.True(t, IsTooManyAuthAttempts(err))
+	assert.Equal(t, http.StatusUnauthorized, errors.HTTPStatus(err))
+}
+
 func TestDoWithAuthGivesUpAfterRefusedCredentials(t *testing.T) {
 	helper := &countingCredentialHelper{mockCredentialHelper: newMockCredentialHelper()}
 	_, err, called := authAttempt(t, helper, "/repo/lfs/foo?secret=1", func(_ string, w http.ResponseWriter, _ *http.Request) {
 		refuse(w)
 	})
 
-	require.NotNil(t, err)
-	assert.True(t, IsTooManyAuthAttempts(err))
-	assert.Equal(t, http.StatusUnauthorized, errors.HTTPStatus(err))
+	assertGivenUp(t, err)
 	assert.Contains(t, err.Error(), "/repo/lfs/foo: ")
 	assert.NotContains(t, err.Error(), "secret")
-	assert.Equal(t, 3, helper.rejected)
-	assert.Equal(t, 4, called)
+	assert.Equal(t, 4, helper.rejected)
+	assert.Equal(t, maxAuthRefusals, called)
 }
 
-func TestDoWithAuthDoesNotRepeatTokenLinks(t *testing.T) {
+func TestDoWithAuthGivesUpOnTokenLinks(t *testing.T) {
 	helper := &countingCredentialHelper{mockCredentialHelper: newMockCredentialHelper()}
 	_, err, called := authAttempt(t, helper, "/repo/lfs/foo?token=abc", func(_ string, w http.ResponseWriter, _ *http.Request) {
 		refuse(w)
 	})
 
-	require.NotNil(t, err)
-	assert.True(t, errors.IsAuthError(err))
-	assert.Equal(t, http.StatusUnauthorized, errors.HTTPStatus(err))
+	assertGivenUp(t, err)
 	assert.Equal(t, 0, helper.rejected)
-	// Once without authentication, once more after learning that the server
-	// uses basic authentication.
-	assert.Equal(t, 2, called)
+	assert.Equal(t, maxAuthRefusals, called)
 }
 
-func TestDoWithAuthCountsARefusalOncePerRedirect(t *testing.T) {
-	var other *httptest.Server
-	var redirected int32
-	other = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		// Refuses the first two sets of credentials.
-		if len(req.Header.Get("Authorization")) == 0 || atomic.AddInt32(&redirected, 1) <= 2 {
+// redirected answers like a host which wants credentials and then redirects to
+// another one, which refuses the given number of sets of credentials.
+func redirected(t *testing.T, refusals int32) (error, int) {
+	var seen, answers int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if len(req.Header.Get("Authorization")) == 0 || atomic.AddInt32(&seen, 1) <= refusals {
+			atomic.AddInt32(&answers, 1)
 			refuse(w)
 		}
 	}))
-	defer other.Close()
+	t.Cleanup(other.Close)
 
 	helper := &countingCredentialHelper{mockCredentialHelper: newMockCredentialHelper()}
-	res, err, _ := authAttempt(t, helper, "/repo/lfs/foo", func(srvURL string, w http.ResponseWriter, req *http.Request) {
+	_, err, _ := authAttempt(t, helper, "/repo/lfs/foo", func(_ string, w http.ResponseWriter, req *http.Request) {
 		if len(req.Header.Get("Authorization")) == 0 {
+			atomic.AddInt32(&answers, 1)
 			refuse(w)
 			return
 		}
@@ -115,9 +117,18 @@ func TestDoWithAuthCountsARefusalOncePerRedirect(t *testing.T) {
 		w.WriteHeader(http.StatusTemporaryRedirect)
 	})
 
-	require.Nil(t, err)
-	assert.Equal(t, http.StatusOK, res.StatusCode)
-	assert.Equal(t, 2, helper.rejected)
+	return err, int(atomic.LoadInt32(&answers))
+}
+
+func TestDoWithAuthSignsInBehindARedirect(t *testing.T) {
+	err, _ := redirected(t, 1)
+	assert.Nil(t, err)
+}
+
+func TestDoWithAuthCountsRefusalsAcrossRedirects(t *testing.T) {
+	err, answers := redirected(t, 100)
+	assertGivenUp(t, err)
+	assert.Equal(t, maxAuthRefusals, answers)
 }
 
 func TestDoWithAuthGivesUpOnEndlessMultistage(t *testing.T) {
@@ -129,10 +140,8 @@ func TestDoWithAuthGivesUpOnEndlessMultistage(t *testing.T) {
 		refuse(w)
 	})
 
-	require.NotNil(t, err)
-	assert.True(t, IsTooManyAuthAttempts(err))
-	assert.Equal(t, 3, helper.rejected)
-	assert.Equal(t, 1+maxAuthStages+3, called)
+	assertGivenUp(t, err)
+	assert.Equal(t, maxAuthRefusals, called)
 }
 
 type emptyCredentialHelper struct{ *mockCredentialHelper }

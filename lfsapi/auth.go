@@ -15,22 +15,29 @@ import (
 	"github.com/rubyist/tracerx"
 )
 
-var defaultEndpointFinder = NewEndpointFinder(nil)
+var (
+	defaultEndpointFinder  = NewEndpointFinder(nil)
+	defaultMaxAuthAttempts = 3
+)
 
 // DoWithAuth sends an HTTP request to get an HTTP response. It attempts to add
 // authentication from netrc or git's credential helpers if necessary,
 // supporting basic authentication.
 func (c *Client) DoWithAuth(remote string, access creds.Access, req *http.Request) (*http.Response, error) {
-	worthRepeating := c.AuthRetry(access, req)
-	res, err := c.doWithAuth(remote, access, req, nil)
+	count := 0
+	res, err := c.doWithAuth(remote, &count, access, req, nil)
+	err = limitAuth(req, res, err)
 
-	if worthRepeating(err) {
-		// This case represents a rejected request that should have
-		// been authenticated but wasn't, or whose credentials were
-		// refused. Do not count this against our redirection maximum.
-		newAccess := c.Endpoints.AccessFor(access.URL())
-		tracerx.Printf("api: http response indicates %q authentication. Resubmitting...", newAccess.Mode())
-		return c.DoWithAuth(remote, newAccess, req)
+	if errors.IsAuthError(err) {
+		if len(req.Header.Get("Authorization")) == 0 {
+			// This case represents a rejected request that
+			// should have been authenticated but wasn't. Do
+			// not count this against our redirection
+			// maximum.
+			newAccess := c.Endpoints.AccessFor(access.URL())
+			tracerx.Printf("api: http response indicates %q authentication. Resubmitting...", newAccess.Mode())
+			return c.DoWithAuth(remote, newAccess, req)
+		}
 	}
 
 	return res, err
@@ -40,25 +47,17 @@ func (c *Client) DoWithAuth(remote string, access creds.Access, req *http.Reques
 // the same way as DoWithAuth, but will not retry the request if it fails with
 // an authorization error.
 func (c *Client) DoWithAuthNoRetry(remote string, access creds.Access, req *http.Request) (*http.Response, error) {
-	return c.doWithAuth(remote, access, req, nil)
+	count := 0
+	res, err := c.doWithAuth(remote, &count, access, req, nil)
+	return res, limitAuth(req, res, err)
 }
 
-// AuthRetry is called before a request is sent with the given access. The
-// function it returns reports whether the request, having failed with the given
-// error, can fare differently when it is sent again: because the server asks for
-// another kind of authentication, or because credentials were sent and refused.
-func (c *Client) AuthRetry(access creds.Access, req *http.Request) func(error) bool {
-	state := authStateOf(req)
-	before := *state
-
-	return func(err error) bool {
-		if !errors.IsAuthError(err) {
-			return false
-		}
-
-		newAccess := c.Endpoints.AccessFor(access.URL())
-		return *state != before || newAccess.Mode() != access.Mode()
-	}
+// DoAuthorized sends a request which already carries its authorization. The
+// server refusing it counts against the same limit as in DoWithAuth.
+func (c *Client) DoAuthorized(req *http.Request) (*http.Response, error) {
+	res, err := c.Do(req)
+	countRefusal(req, res)
+	return res, limitAuth(req, res, err)
 }
 
 // DoAPIRequestWithAuth sends an HTTP request to get an HTTP response similarly
@@ -71,8 +70,13 @@ func (c *Client) DoAPIRequestWithAuth(remote string, req *http.Request) (*http.R
 	return c.DoWithAuth(remote, access, req)
 }
 
-func (c *Client) doWithAuth(remote string, access creds.Access, req *http.Request, via []*http.Request) (*http.Response, error) {
-	state := authStateOf(req)
+func (c *Client) doWithAuth(remote string, count *int, access creds.Access, req *http.Request, via []*http.Request) (*http.Response, error) {
+	if *count == defaultMaxAuthAttempts {
+		return nil, fmt.Errorf("too many authentication attempts")
+	}
+
+	// Kept in the context, so it must exist before a redirect copies that.
+	authRefusals(req)
 	req.Header = c.client.ExtraHeadersFor(req)
 
 	credWrapper, err := c.getCreds(remote, access, req)
@@ -81,16 +85,9 @@ func (c *Client) doWithAuth(remote string, access creds.Access, req *http.Reques
 	}
 	c.credContext.SetStateFields(credWrapper.Creds["state[]"])
 
-	res, err := c.doWithCreds(req, credWrapper, access, via)
+	res, err := c.doWithCreds(req, count, credWrapper, access, via)
 	if err != nil {
 		if errors.IsAuthError(err) {
-			// After a redirect to another host, the call which sent
-			// the request there has dealt with the refusal. The
-			// credentials of this call never reached that host.
-			if res != nil && res.Request != nil && res.Request.URL.Host != req.URL.Host {
-				return res, err
-			}
-
 			multistage := credWrapper.Creds.IsMultistage()
 			newMode, newModes, headers := getAuthAccess(res, access.Mode(), c.access, multistage)
 			newAccess := access.Upgrade(newMode)
@@ -101,17 +98,13 @@ func (c *Client) doWithAuth(remote string, access creds.Access, req *http.Reques
 
 			if credWrapper.Creds != nil {
 				req.Header.Del("Authorization")
-				if multistage && state.stages < maxAuthStages && res != nil && res.StatusCode == 401 {
-					state.stages++
+				if multistage && *count < defaultMaxAuthAttempts && res != nil && res.StatusCode == 401 {
+					*count++
 				} else {
 					credWrapper.CredentialHelper.Reject(credWrapper.Creds)
-					state.refused++
 				}
 			}
 			c.credContext.SetWWWAuthHeaders(headers)
-			if state.refused >= maxRefusedCredentials {
-				return res, newTooManyAuthAttemptsError(res, req, err)
-			}
 		}
 	}
 
@@ -122,9 +115,11 @@ func (c *Client) doWithAuth(remote string, access creds.Access, req *http.Reques
 	return res, err
 }
 
-func (c *Client) doWithCreds(req *http.Request, credWrapper creds.CredentialHelperWrapper, access creds.Access, via []*http.Request) (*http.Response, error) {
+func (c *Client) doWithCreds(req *http.Request, count *int, credWrapper creds.CredentialHelperWrapper, access creds.Access, via []*http.Request) (*http.Response, error) {
 	if access.Mode() == creds.NegotiateAccess {
-		return c.doWithNegotiate(req, credWrapper)
+		res, err := c.doWithNegotiate(req, credWrapper)
+		countRefusal(req, res)
+		return res, err
 	}
 
 	req.Header.Set("User-Agent", lfshttp.UserAgent)
@@ -136,6 +131,7 @@ func (c *Client) doWithCreds(req *http.Request, credWrapper creds.CredentialHelp
 
 	redirectedReq, res, err := c.client.DoWithRedirect(client, req, "", via)
 	if err != nil || res != nil {
+		countRefusal(req, res)
 		return res, err
 	}
 
@@ -143,7 +139,7 @@ func (c *Client) doWithCreds(req *http.Request, credWrapper creds.CredentialHelp
 		return res, errors.New(tr.Tr.Get("failed to redirect request"))
 	}
 
-	return c.doWithAuth("", access, redirectedReq, via)
+	return c.doWithAuth("", count, access, redirectedReq, via)
 }
 
 // getCreds fills the authorization header for the given request if possible,

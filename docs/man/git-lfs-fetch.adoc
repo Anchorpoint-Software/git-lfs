@@ -85,10 +85,15 @@ known, as for network errors. `done` is only reported for an object whose file i
 the local storage has the expected size.
 Without `--batch`, each object is a batch of its own.
 
-A request is sent again only if the server asks for another kind of
-authentication or if it refused credentials which had been sent. It is given up
-after three refused sets of credentials, and at once if no credentials are
-found, in both cases with status 401. This also applies without `--report`.
+A request is given up when the server has answered it with status 401 for the
+fifth time, counting repeats, redirects and authentication stages. This also
+applies without `--report`. If no credentials are found for a server which asks
+for them, the object fails at once, with status 401.
+
+A download or upload link which answers 401 although there are no credentials to
+add, such as a link with its own `?token=` or an `authenticated` one, is
+requested five times unchanged. No new link is asked for, and the object fails
+with status 401.
 
 A failed object does not end the command, and the exit status does not reflect
 it. The command ends when standard input is closed.

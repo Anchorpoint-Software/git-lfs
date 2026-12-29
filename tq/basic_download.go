@@ -283,9 +283,8 @@ func configureBasicDownloadAdapter(m *concreteManifest) {
 }
 
 func (a *basicDownloadAdapter) makeRequest(t *Transfer, req *http.Request) (*http.Response, error) {
-	worthRepeating := a.authRetry(t, req)
 	res, err := a.doHTTP(t, req)
-	if worthRepeating(err) {
+	if errors.IsAuthError(err) && len(req.Header.Get("Authorization")) == 0 {
 		return a.makeRequest(t, req)
 	}
 

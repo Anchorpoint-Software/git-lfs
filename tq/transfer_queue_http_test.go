@@ -96,7 +96,7 @@ func TestDownloadLinkRefusingATokenIsGivenUp(t *testing.T) {
 
 	require.NotNil(t, objectErrors[testOid])
 	assert.Equal(t, http.StatusUnauthorized, errors.HTTPStatus(objectErrors[testOid]))
-	assert.Less(t, requests, 10)
+	assert.Equal(t, 5, requests)
 }
 
 func TestAuthenticatedDownloadLinkRefusingIsGivenUp(t *testing.T) {
@@ -104,7 +104,7 @@ func TestAuthenticatedDownloadLinkRefusingIsGivenUp(t *testing.T) {
 
 	require.NotNil(t, objectErrors[testOid])
 	assert.Equal(t, http.StatusUnauthorized, errors.HTTPStatus(objectErrors[testOid]))
-	assert.Less(t, requests, 10)
+	assert.Equal(t, 5, requests)
 }
 
 func TestObjectErrorOfARequestedObject(t *testing.T) {
