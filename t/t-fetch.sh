@@ -1018,7 +1018,7 @@ begin_test "fetch --stdin-pointer --batch --report"
   grep -v '"event":"progress"' first-batch.log > first.log
   [ "3" -eq "$(wc -l < first.log)" ]
   grep "^{\"event\":\"done\",\"oid\":\"$first_oid\"}$" first.log
-  grep "^{\"event\":\"failed\",\"oid\":\"$unknown_oid\",\"message\":\".*does not exist.*\"}$" first.log
+  grep "^{\"event\":\"failed\",\"oid\":\"$unknown_oid\",\"message\":\".*does not exist.*\",\"status\":404}$" first.log
   [ '{"event":"batch","failed":1}' = "$(tail -n 1 first.log)" ]
   grep "^{\"event\":\"progress\",\"oid\":\"$first_oid\",\"done\":5,\"size\":5}$" first-batch.log
 
@@ -1118,6 +1118,8 @@ begin_test "fetch --report: every failed object has its own message"
 
   grep "\"failed\",\"oid\":\"$zero_oid\",\"message\":\".*$zero_oid\] Object $zero_oid does not exist" first.log
   [ '{"event":"batch","failed":4}' = "$(tail -n 1 first.log)" ]
+  [ "2" -eq "$(grep -c '"status":404}$' unknown.log)" ]
+  grep '"status":500}$' broken.log
 
   printf '{"event":"done","oid":"%s"}\n{"event":"done","oid":"%s"}\n{"event":"batch","failed":0}\n' \
     "$first_oid" "$first_oid" > expected.log
@@ -1137,6 +1139,78 @@ begin_test "fetch --report without --batch: flush is not a separator"
   grep -v '"event":"progress"' report.log > events.log
   printf '{"event":"done","oid":"%s"}\n{"event":"batch","failed":0}\n' "$first_oid" > expected.log
   diff -u expected.log events.log
+)
+end_test
+
+begin_test "fetch --report: refused credentials end the request"
+(
+  set -e
+  setup_stdin_pointer_repo "$reponame-stdin-auth"
+  first_oid="$(calc_oid "first")"
+
+  # a helper which always answers, with a password the server answers with 401
+  git config --replace-all credential.helper ""
+  git config --add credential.helper '!f() { test "$1" = get && printf "username=user\npassword=rejected\n"; :; }; f'
+
+  set +e
+  {
+    stdin_pointer a.dat "first"
+    echo "flush"
+  } | GIT_TRACE=1 timeout 60 git lfs fetch --stdin-pointer --batch --report > report.log 2> fetch.log
+  res=${PIPESTATUS[1]}
+  set -e
+
+  [ "0" -eq "$res" ]
+  grep "^{\"event\":\"failed\",\"oid\":\"$first_oid\",\"message\":\".*too many authentication attempts\",\"status\":401}$" report.log
+  grep '{"event":"batch","failed":1}' report.log
+  requests="$(grep -c "HTTP: POST" fetch.log)"
+  [ "$requests" -le 5 ]
+)
+end_test
+
+begin_test "fetch --report: done only for a complete object"
+(
+  set -e
+  setup_stdin_pointer_repo "$reponame-stdin-truncated"
+  first_oid="$(calc_oid "first")"
+
+  # a truncated object which cannot be replaced
+  dir=".git/lfs/objects/${first_oid:0:2}/${first_oid:2:2}"
+  mkdir -p "$dir"
+  printf "fi" > "$dir/$first_oid"
+  chmod a-w "$dir/$first_oid"
+
+  {
+    stdin_pointer a.dat "first"
+    echo "flush"
+  } | git lfs fetch --stdin-pointer --batch --report > report.log 2> fetch.log
+  chmod u+w "$dir/$first_oid"
+
+  # Only Windows refuses to replace a read-only file.
+  if [ "$IS_WINDOWS" -eq 1 ]; then
+    grep "^{\"event\":\"failed\",\"oid\":\"$first_oid\",\"message\":\".*incomplete\"}$" report.log
+    grep '{"event":"batch","failed":1}' report.log
+  else
+    grep "\"done\",\"oid\":\"$first_oid\"" report.log
+    assert_local_object "$first_oid" 5
+  fi
+)
+end_test
+
+begin_test "fetch --report: neither a download nor an error for an object"
+(
+  set -e
+  setup_stdin_pointer_repo "$reponame-stdin-no-action"
+  oid="$(calc_oid "batch-no-action")"
+
+  {
+    stdin_pointer a.dat "batch-no-action"
+    echo "flush"
+  } | git lfs fetch --stdin-pointer --batch --report > report.log 2> fetch.log
+
+  printf '{"event":"failed","oid":"%s","message":"[%s] Object is missing on the server","status":404}\n{"event":"batch","failed":1}\n' \
+    "$oid" "$oid" > expected.log
+  diff -u expected.log report.log
 )
 end_test
 

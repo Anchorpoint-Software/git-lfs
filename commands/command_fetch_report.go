@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/git-lfs/git-lfs/v3/errors"
 	"github.com/git-lfs/git-lfs/v3/lfs"
 	"github.com/git-lfs/git-lfs/v3/tq"
 	"github.com/git-lfs/git-lfs/v3/tr"
@@ -34,6 +35,7 @@ type fetchFailedEvent struct {
 	Event   string `json:"event"`
 	Oid     string `json:"oid"`
 	Message string `json:"message"`
+	Status  int    `json:"status,omitempty"`
 }
 
 type fetchBatchEvent struct {
@@ -87,11 +89,11 @@ func (r *fetchReporter) done(oid string) {
 	r.write(fetchDoneEvent{"done", oid})
 }
 
-func (r *fetchReporter) failed(oid, message string) {
+func (r *fetchReporter) failed(oid, message string, status int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	r.write(fetchFailedEvent{"failed", oid, message})
+	r.write(fetchFailedEvent{"failed", oid, message, status})
 }
 
 func (r *fetchReporter) batch(failed int) {
@@ -117,12 +119,13 @@ const maxGeneralMessage = 2048
 
 // fetchErrors collects the errors of the objects of one batch.
 type fetchErrors struct {
-	mu    sync.Mutex
-	byOid map[string][]string
+	mu     sync.Mutex
+	byOid  map[string][]string
+	status map[string]int
 }
 
 func newFetchErrors() *fetchErrors {
-	return &fetchErrors{byOid: make(map[string][]string)}
+	return &fetchErrors{byOid: make(map[string][]string), status: make(map[string]int)}
 }
 
 func (e *fetchErrors) add(oid string, err error) {
@@ -132,32 +135,37 @@ func (e *fetchErrors) add(oid string, err error) {
 	if message := err.Error(); !slices.Contains(e.byOid[oid], message) {
 		e.byOid[oid] = append(e.byOid[oid], message)
 	}
+	e.status[oid] = errors.HTTPStatus(err)
 }
 
-// message returns why the object failed: its own errors, or else the general
-// ones of the batch.
-func (e *fetchErrors) message(oid string, general []error) string {
+// reason returns why the object failed, from its own errors or else from the
+// general ones of the batch, and the HTTP status if one is known.
+func (e *fetchErrors) reason(oid string, general []error) (string, int) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
 	if own := e.byOid[oid]; len(own) > 0 {
-		return strings.Join(own, "\n")
+		return strings.Join(own, "\n"), e.status[oid]
 	}
 
 	var messages []string
+	status := 0
 	for _, err := range general {
+		if status == 0 {
+			status = errors.HTTPStatus(err)
+		}
 		if message := err.Error(); !slices.Contains(messages, message) {
 			messages = append(messages, message)
 		}
 	}
 	joined := strings.Join(messages, "\n")
 	if joined == "" {
-		return tr.Tr.Get("Object was not downloaded")
+		return tr.Tr.Get("Object was not downloaded"), status
 	}
 	if len(joined) > maxGeneralMessage {
 		joined = strings.ToValidUTF8(joined[:maxGeneralMessage], "")
 	}
-	return joined
+	return joined, status
 }
 
 // fetchReported downloads one batch and reports exactly one "done" or "failed"
@@ -204,9 +212,16 @@ func fetchReported(allPointers []*lfs.WrappedPointer, r *fetchReporter) {
 	go func() {
 		defer wg.Done()
 		for t := range transfers {
-			if waiting[t.Oid] > 0 {
+			if waiting[t.Oid] == 0 {
+				continue
+			}
+			// A transfer also succeeds if its file could not be put in
+			// place while another one of that name exists.
+			if objectInStore(t.Oid, t.Size) {
 				waiting[t.Oid]--
 				r.done(t.Oid)
+			} else {
+				errs.add(t.Oid, errors.New(tr.Tr.Get("[%v] Object in the local store is incomplete", t.Oid)))
 			}
 		}
 	}()
@@ -233,7 +248,8 @@ func fetchReported(allPointers []*lfs.WrappedPointer, r *fetchReporter) {
 		if objectInStore(p.Oid, p.Size) {
 			r.done(p.Oid)
 		} else {
-			r.failed(p.Oid, errs.message(p.Oid, q.GeneralErrors()))
+			message, status := errs.reason(p.Oid, q.GeneralErrors())
+			r.failed(p.Oid, message, status)
 			failed++
 		}
 	}

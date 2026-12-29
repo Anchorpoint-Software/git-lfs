@@ -309,6 +309,16 @@ func OnObjectError(f func(oid string, err error)) Option {
 	}
 }
 
+// notOnServerError is the reason for an object for which the server names
+// neither a download nor an error.
+type notOnServerError struct{ oid string }
+
+func (e *notOnServerError) Error() string {
+	return tr.Tr.Get("[%v] Object is missing on the server", e.oid)
+}
+
+func (e *notOnServerError) HTTPStatus() int { return 404 }
+
 // attributedError marks an error which belongs to one or more objects.
 type attributedError struct{ error }
 
@@ -712,6 +722,9 @@ func (q *TransferQueue) enqueueAndCollectRetriesFor(batch batch) (batch, error) 
 					q.wait.Done()
 				}
 			} else if a == nil && manifest.standaloneTransferAgent == "" {
+				if q.direction == Download {
+					q.giveUp(tr.Oid, &notOnServerError{tr.Oid})
+				}
 				q.Skip(o.Size)
 				q.wait.Done()
 			} else {

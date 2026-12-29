@@ -80,6 +80,11 @@ type ObjectError struct {
 	Message string `json:"message"`
 }
 
+// HTTPStatus returns the status code the server gave for the object.
+func (e *ObjectError) HTTPStatus() int {
+	return e.Code
+}
+
 func (e *ObjectError) Error() string {
 	return fmt.Sprintf("[%d] %s", e.Code, e.Message)
 }

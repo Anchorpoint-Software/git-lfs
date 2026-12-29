@@ -1,6 +1,7 @@
 package lfsapi
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"net/http"
@@ -62,9 +63,10 @@ func (c *Client) DoAPIRequestWithAuth(remote string, req *http.Request) (*http.R
 
 func (c *Client) doWithAuth(remote string, count *int, access creds.Access, req *http.Request, via []*http.Request) (*http.Response, error) {
 	if *count == defaultMaxAuthAttempts {
-		return nil, fmt.Errorf("too many authentication attempts")
+		return nil, tooManyAuthAttemptsError{}
 	}
 
+	refused := refusals(req)
 	req.Header = c.client.ExtraHeadersFor(req)
 
 	credWrapper, err := c.getCreds(remote, access, req)
@@ -90,9 +92,13 @@ func (c *Client) doWithAuth(remote string, count *int, access creds.Access, req 
 					*count++
 				} else {
 					credWrapper.CredentialHelper.Reject(credWrapper.Creds)
+					*refused++
 				}
 			}
 			c.credContext.SetWWWAuthHeaders(headers)
+			if *refused >= maxRefusedCredentials {
+				return res, tooManyAuthAttemptsError{}
+			}
 		}
 	}
 
@@ -124,6 +130,7 @@ func (c *Client) doWithCreds(req *http.Request, count *int, credWrapper creds.Cr
 		return res, errors.New(tr.Tr.Get("failed to redirect request"))
 	}
 
+	redirectedReq = redirectedReq.WithContext(context.WithValue(redirectedReq.Context(), refusalsKey{}, refusals(req)))
 	return c.doWithAuth("", count, access, redirectedReq, via)
 }
 
